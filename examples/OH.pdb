@@ -1,0 +1,6 @@
+REMARK original generated coordinate pdb file
+ATOM      1  OH3 OH3 L   4      12.618   5.100  16.831  1.00  0.00      OH3  O
+ATOM      2  H1  OH3 L   4      13.618   5.100  16.831  0.00  0.00      OH3  H
+ATOM      3  H2  OH3 L   4      12.118   5.966  16.831  0.00  0.00      OH3  H
+ATOM      4  H3  OH3 L   4      12.118   4.234  16.831  0.00  0.00      OH3  H
+END

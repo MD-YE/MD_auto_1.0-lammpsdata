@@ -1,0 +1,18 @@
+* Created by AuToFF
+* Modified by JianLiu
+* 
+
+BONDS
+OI    HI         543.000      0.9820
+
+ANGLES
+HI   OI   HI    79.0263   113.4000
+
+NONBONDED nbxmod  5 atom cdiel shift vatom vdistance vswitch -
+cutnb 14.0 ctofnb 12.0 ctonnb 10.0 eps 1.0 e14fac 0.8333
+OI     0.0       -0.184800     1.776600         
+HI     0.0       -0.010000     0.450000      
+
+
+
+END

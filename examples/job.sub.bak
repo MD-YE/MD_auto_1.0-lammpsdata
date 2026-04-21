@@ -1,0 +1,210 @@
+#!/bin/bash
+# 
+# job.sub - 集成三种力场分配方式的自动化脚本（v2.0）
+#
+
+set -e
+set -o pipefail
+
+# ======================================================================
+# 1. 用户配置区 (在此按类别填写你的 PDB 和力场)
+# ======================================================================
+
+# --- 轨道 A: 有机/复杂体系 (需运行 MATCH.pl) ---
+MATCH_PDBS=("L1.pdb")
+MATCH_COUNTS=(10)
+MATCH_FF="top_all36_cgenff"
+
+# --- 轨道 B: water/ion体系 (使用 .str 文件，如你找到的 water_ions.str) ---
+STR_FILES=("toppar_water_ions.str")
+# 注意：如果 solvate.pdb 是水和 OH 的混合文件，请只保留一个数量
+# 这里假设 solvate.pdb 是水分子模板，OH.pdb 放在自定义轨道
+STR_PDBS=("solvate.pdb")
+STR_COUNTS=(50)
+#STR_RESIDUES="TIP3"
+# --- 轨道 C: 自定义体系 (已有 RTF/PRM，通常放 OH-/H3O+) ---
+CUSTOM_RTF=("h3o_custom.rtf")
+CUSTOM_PRM=("h3o_custom.prm")
+CUSTOM_PDBS=("OH.pdb")
+CUSTOM_COUNTS=(10)
+
+# --- 全局设置 ---
+BOX_SIZE=70.0
+PROJ_NAME="nafion_system"
+VMD_EXE="vmd"
+
+# ======================================================================
+# 2. 步骤执行
+# ======================================================================
+
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
+
+# Step 1: 为轨道 A 运行 MATCH
+log "Step 1: 处理有机单体 (MATCH)..."
+for pdb in "${MATCH_PDBS[@]}"; do
+    base="${pdb%.pdb}"
+    if [ ! -f "${base}.rtf" ]; then
+        perl ./MATCH.pl -forcefield "$MATCH_FF" "$pdb"
+    fi
+done
+
+# Step 2: 调用 Python 脚本合并三类力场
+log "Step 2: 合并三轨力场文件..."
+python3 merge_ff.py \
+    --match_pdbs ${MATCH_PDBS[@]} \
+    --str_files ${STR_FILES[@]} \
+    --str_residues ${STR_RESIDUES} \
+    --custom_rtf ${CUSTOM_RTF[@]} \
+    --custom_prm ${CUSTOM_PRM[@]} \
+    --out_rtf "merged.rtf" \
+    --out_prm "merged.prm"
+
+# Step 3: 使用 PACKMOL 填充盒子
+log "Step 3: 运行 PACKMOL..."
+cat > packmol.inp << EOF
+tolerance 2.0
+output system.pdb
+filetype pdb
+EOF
+
+ALL_PDBS=("${MATCH_PDBS[@]}" "${STR_PDBS[@]}" "${CUSTOM_PDBS[@]}")
+ALL_COUNTS=("${MATCH_COUNTS[@]}" "${STR_COUNTS[@]}" "${CUSTOM_COUNTS[@]}")
+
+# 检查数组长度
+if [ ${#ALL_PDBS[@]} -ne ${#ALL_COUNTS[@]} ]; then
+    log "ERROR: PDB 文件数量与数量数组长度不一致！"
+    exit 1
+fi
+
+for i in "${!ALL_PDBS[@]}"; do
+    cat >> packmol.inp << EOF
+structure ${ALL_PDBS[$i]}
+  number ${ALL_COUNTS[$i]}
+  inside box 0. 0. 0. $BOX_SIZE $BOX_SIZE $BOX_SIZE
+  center
+end structure
+EOF
+done
+packmol < packmol.inp | tee packmol.log
+
+# Step 3.5: 生成带链ID的独立PDB
+log "Step 3.5: 生成带链ID的PDB文件..."
+CMD_ARGS=""
+SEG_NAMES=()
+OUT_FILES=()
+for i in "${!ALL_PDBS[@]}"; do
+    pdb="${ALL_PDBS[$i]}"
+    count="${ALL_COUNTS[$i]}"
+    # 根据 PDB 所属轨道确定 segment 名（请根据实际体系调整）
+    if [[ " ${MATCH_PDBS[@]} " =~ " ${pdb} " ]]; then
+        seg="L1"
+    elif [[ " ${STR_PDBS[@]} " =~ " ${pdb} " ]]; then
+        seg="WAT"
+    elif [[ " ${CUSTOM_PDBS[@]} " =~ " ${pdb} " ]]; then
+        seg="OH3"
+    else
+        seg="SEG${i}"
+    fi
+    out_file="${seg}_chain.pdb"
+    CMD_ARGS+=" --template $pdb $count --segname $seg --out $out_file"
+    SEG_NAMES+=("$seg")
+    OUT_FILES+=("$out_file")
+done
+
+python3 assign_chainid.py system.pdb $CMD_ARGS
+
+# Step 4: 生成 PSF
+log "Step 4: 生成 PSF 文件 (psfgen)..."
+cat > psfgen.tcl << EOF
+package require psfgen
+topology merged.rtf
+
+pdbalias residue HOH TIP3
+pdbalias atom TIP3 O OH2
+pdbalias residue OH3 H3O
+EOF
+
+for i in "${!SEG_NAMES[@]}"; do
+    seg="${SEG_NAMES[$i]}"
+    pdb_file="${OUT_FILES[$i]}"
+    if [ "$seg" = "L1" ]; then
+        echo "segment $seg { pdb $pdb_file; auto angles dihedrals }" >> psfgen.tcl
+    else
+        echo "segment $seg { pdb $pdb_file }" >> psfgen.tcl
+    fi
+    echo "coordpdb $pdb_file $seg" >> psfgen.tcl
+done
+
+cat >> psfgen.tcl << EOF
+writepsf ${PROJ_NAME}.psf
+writepdb template.pdb
+quit
+EOF
+
+export VMDNOGRAPHICS=1
+$VMD_EXE -dispdev text -e psfgen.tcl -eofexit > vmd.log 2>&1
+
+if [ ! -f "${PROJ_NAME}.psf" ]; then
+    log "ERROR: VMD 未能生成 PSF 文件，请检查 vmd.log"
+    exit 1
+fi
+
+# Step 4.5: 用 system.pdb 的真实坐标替换 template.pdb 中的坐标
+log "Step 4.5: 替换坐标为 PACKMOL 生成的 system.pdb..."
+python3 - << 'EOF'
+import sys
+
+def read_pdb_atoms(filename):
+    atoms = []
+    with open(filename, 'r') as f:
+        for line in f:
+            if line.startswith('ATOM') or line.startswith('HETATM'):
+                atoms.append(line.rstrip())
+    return atoms
+
+# 读取两个文件
+sys_atoms = read_pdb_atoms('system.pdb')
+tpl_atoms = read_pdb_atoms('template.pdb')
+
+if len(sys_atoms) != len(tpl_atoms):
+    sys.stderr.write(f"错误: 原子数不匹配 (system.pdb: {len(sys_atoms)}, template.pdb: {len(tpl_atoms)})\n")
+    sys.exit(1)
+
+# 替换坐标：保持 template.pdb 的其他字段，只替换 x,y,z (列31-54)
+with open('template.pdb', 'r') as fin, open('final.pdb', 'w') as fout:
+    sys_idx = 0
+    for line in fin:
+        if line.startswith('ATOM') or line.startswith('HETATM'):
+            # 提取 system.pdb 对应原子的坐标字段 (30-54)
+            sys_line = sys_atoms[sys_idx]
+            coords = sys_line[30:54]
+            new_line = line[:30] + coords + line[54:]
+            fout.write(new_line)
+            sys_idx += 1
+        else:
+            fout.write(line)
+
+print("坐标替换完成，生成 final.pdb")
+EOF
+
+if [ ! -f final.pdb ]; then
+    log "ERROR: 坐标替换失败"
+    exit 1
+fi
+
+# Step 5: 转换至 LAMMPS
+log "Step 5: 转换为 LAMMPS Data..."
+# charmm2lammps.pl 需要 .rtf, .prm, .psf, .pdb 四个文件，且 pdb 文件坐标需与 psf 对应
+# 我们使用 template.pdb（由 VMD 写出）作为坐标文件，它已经与 psf 原子顺序一致
+cp final.pdb ${PROJ_NAME}.pdb
+cp merged.rtf top_merged.rtf 
+cp merged.prm par_merged.prm 
+#perl charmm2lammps.pl merged ${PROJ_NAME} -water -ions > charmm2lammps.log 2>&1
+perl charmm2lammps.pl merged ${PROJ_NAME} > charmm2lammps.log 2>&1
+
+if [ ! -f "${PROJ_NAME}.data" ]; then
+    log "ERROR: charmm2lammps.pl 未能生成 data 文件，请检查 charmm2lammps.log"
+    exit 1
+fi
+
+log "Done! 生成文件: ${PROJ_NAME}.data"

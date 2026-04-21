@@ -1,0 +1,5 @@
+REMARK original generated coordinate pdb file    
+ATOM      1  OH2 TIP3W   2      27.122  37.392  81.400  1.00  0.00           O
+ATOM      2  H1  TIP3W   3      27.299  36.429  81.600  1.00  0.00           H
+ATOM      3  H2  TIP3W   3      27.406  37.589  80.470  1.00  0.00           H
+END
